@@ -1,0 +1,11 @@
+langchain
+langchain-core
+langchain-openai
+langgraph
+gradio
+fastapi
+uvicorn
+python-dotenv
+requests
+pydantic
+pydantic-settings

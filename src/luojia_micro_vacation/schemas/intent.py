@@ -1,0 +1,2 @@
+"""Intent schema placeholder."""
+
