@@ -8,7 +8,7 @@ import { TripSummary } from "@/components/trip-summary"
 import { Skeleton } from "@/components/ui/skeleton"
 
 interface TransitInfo {
-  mode: "walk" | "drive" | "transit"
+  mode: "walk" | "bike" | "drive" | "transit"
   duration: string
   distance: string
 }
@@ -23,6 +23,8 @@ interface POICard {
   openHours: string
   costPerPerson: number
   category: string
+  transportModeLabel: string
+  transportModeCode: "walk" | "bike" | "drive" | "transit"
   isRegenerating: boolean
   transitToNext?: TransitInfo
 }
@@ -41,7 +43,9 @@ interface ApiCard {
   costPerPerson?: string | number
   category?: string
   transportMode?: string
+  transportModeCode?: string
   transitToNext?: string
+  transitToNextCode?: string | null
 }
 
 interface PlanApiResponse {
@@ -296,6 +300,8 @@ function buildDayData(cards: ApiCard[]): DayData[] {
         openHours: "请以商家实际营业时间为准",
         costPerPerson: parseCost(card.costPerPerson),
         category: card.category || "周末微游",
+        transportModeLabel: card.transportMode || "待确认",
+        transportModeCode: mapTransitMode(card.transportModeCode),
         isRegenerating: false,
         transitToNext: buildTransitInfo(card, index, cards.length),
       })),
@@ -313,23 +319,25 @@ function buildTransitInfo(
   }
 
   return {
-    mode: mapTransitMode(card.transportMode || card.transitToNext),
+    mode: mapTransitMode(card.transitToNextCode || card.transportModeCode),
     duration: card.transitToNext || "查看下一段路线",
     distance: "以地图规划结果为准",
   }
 }
 
-function mapTransitMode(value?: string): TransitInfo["mode"] {
+function mapTransitMode(value?: string | null): TransitInfo["mode"] {
   const normalized = (value || "").toLowerCase()
 
   if (normalized.includes("walk") || normalized.includes("步行")) {
     return "walk"
   }
-
+  if (normalized.includes("bike") || normalized.includes("骑行")) {
+    return "bike"
+  }
   if (
+    normalized.includes("taxi") ||
     normalized.includes("drive") ||
     normalized.includes("car") ||
-    normalized.includes("taxi") ||
     normalized.includes("打车") ||
     normalized.includes("驾车")
   ) {

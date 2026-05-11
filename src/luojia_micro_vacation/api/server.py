@@ -79,7 +79,6 @@ def _build_user_prompt(
             + ", ".join(excluded_poi_names)
             + "."
         )
-
     sections.append(
         "You must still finish by calling submit_final_plan with a valid structured final plan."
     )
@@ -120,13 +119,20 @@ def _transport_label(value: Any) -> str:
     return labels.get(raw, raw)
 
 
+def _transport_code(value: Any) -> str:
+    return getattr(value, "value", str(value))
+
+
 def _build_cards(final_plan: List[TravelPlan]) -> List[Dict[str, Any]]:
     cards: List[Dict[str, Any]] = []
 
     for index, stop in enumerate(final_plan):
-        next_transit = None
+        next_transit_label = None
+        next_transit_code = None
         if index < len(final_plan) - 1:
-            next_transit = _transport_label(final_plan[index + 1].transport_mode)
+            next_stop = final_plan[index + 1]
+            next_transit_label = _transport_label(next_stop.transport_mode)
+            next_transit_code = _transport_code(next_stop.transport_mode)
 
         cards.append(
             {
@@ -138,7 +144,9 @@ def _build_cards(final_plan: List[TravelPlan]) -> List[Dict[str, Any]]:
                 "costPerPerson": stop.estimated_cost,
                 "category": _infer_category(stop),
                 "transportMode": _transport_label(stop.transport_mode),
-                "transitToNext": next_transit or "行程结束",
+                "transportModeCode": _transport_code(stop.transport_mode),
+                "transitToNext": next_transit_label or "行程结束",
+                "transitToNextCode": next_transit_code,
                 "stayRecommendation": stop.stay_recommendation,
             }
         )

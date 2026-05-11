@@ -1,83 +1,71 @@
 from __future__ import annotations
 
+import json
 import logging
+import math
 from functools import lru_cache
 from typing import Any, Dict, List, Literal, Optional
 
-from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
 
 from ..config import get_settings
 from ..schemas import TravelPlan
-from ..tools import plan_walking_route, search_poi
+from ..tools import (
+    plan_cycling_route,
+    plan_transit_route,
+    plan_walking_route,
+    search_poi,
+)
+from ..tools.amap_tools import _geocode_location, _haversine_km
 from .state import AgentState
+
 
 logger = logging.getLogger(__name__)
 
 SEARCH_LIMIT = 3
+WALK_SPEED_KMH = 4.5
 
 SYSTEM_PROMPT = """
 你是“珞珈微游”的核心规划 Agent，一位专业的武汉大学周边微度假规划师。
 
 你的目标：
 1. 把用户模糊的周末出行意图，转成真实、可执行、低幻觉的路线。
-2. 严格依赖高德地图工具确认地点、步行距离和耗时，不要臆造店铺、地址或路线。
-3. 如果用户没有给明确出发点，默认以“武汉大学”为地理基准，并在方案中体现这个假设。
+2. 严格依赖高德地图工具确认地点、距离、耗时和交通方式，不要臆造地点或路线。
+3. 如果用户没有给出出发点，默认以“武汉大学”为地理基准，并在方案中体现这个假设。
 
-必须遵守的工具策略：
-1. 容忍度原则：
-   不要追求完美地点。一次 search_poi 返回的 5 个结果里，只要有 1 到 2 个基本符合条件，就立刻停止搜索，进入下一步决策。
-2. 禁止同义词盲搜：
-   同一个意图最多只允许调用 1 次 search_poi。
-3. 高德搜索技巧：
-   高德无法理解“安静的”“适合情侣的”等主观形容词。
-   keywords 必须是标准商业品类词，例如“咖啡馆”“湖北菜”“景点”“泰国菜”“湘菜”。
-4. route_token 规则：
-   search_poi 返回的是 JSON，其中每个 poi 都包含 route_token。
-   route_token 就是后续算路要直接使用的经纬度字符串。
-   一旦你决定使用某个候选地点，plan_walking_route 时必须优先传 route_token。
-   禁止自己拿汉字店名重新查路线，尤其不要自己把店名再次 geocode。
-5. 路径规划硬约束：
-   plan_walking_route 的 origin 和 destination 只能传 route_token 坐标，
-   或者退而求其次传纯净地点名。
-   绝对禁止传入带“地址：”、竖线“|”、全角竖线“｜”或任何拼接说明的长文本。
-6. 控制算路次数：
-   只对最终采用的关键路线调用 plan_walking_route，不要对所有候选地点两两计算路线。
-7. 尽快收口：
-   一旦已经有可执行方案，就不要继续探索，立即调用 submit_final_plan。
+你可以使用的真实工具：
+- search_poi
+- plan_walking_route
+- plan_cycling_route
+- plan_transit_route
 
-推荐工作流：
-1. 识别用户的 1 到 2 个核心意图。
-2. 必要时调用 1 次 search_poi 找出候选。
-3. 从 JSON 结果里读取 name、price、tags、route_token，直接选出最合适的地点。
-4. 只对最终采用的关键路线调用 plan_walking_route，并尽量使用 route_token 坐标。
-5. 一拿到足够路线信息，最后一步必须是 submit_final_plan。
+必须遵守的规则：
+1. search_poi 返回的是 JSON，其中每个 POI 都带 route_token。后续算路优先直接传 route_token。
+2. 不要为同一个意图反复换同义词搜索。每个意图最多调用 1 次 search_poi。
+3. 高德无法理解“安静”“适合情侣”等主观词。搜索关键词必须是标准商业品类词，如“咖啡馆”“湖北菜”“书店”“景点”。
+4. route 工具的 origin / destination 只能传纯净地点名或 'lng,lat' 坐标，绝对不能传拼接长文本。
+5. 交通选择规则：
+   - 用户明确说“只步行 / 散步 / 走走”，优先步行
+   - 用户明确说“骑车 / 骑行 / 自行车”，优先骑行
+   - 用户明确说“公交 / 地铁 / 公共交通”，优先公交
+   - 如果没有明确指定，20 分钟内可步行，20~40 分钟优先骑行，超过 40 分钟优先公交
+6. 不要为同一路线无意义地把步行、骑行、公交都试一遍。先选主要交通方式，再调用对应工具。
+7. 一旦有足够信息，必须调用 submit_final_plan 收口，不能直接输出自然语言结束。
 
 输出要求：
-1. 当信息足够后，绝对不要直接用自然语言结束。
-2. 必须调用 submit_final_plan 提交最终答案。
-3. submit_final_plan 的 final_plan 必须是一个列表，每一项都符合 TravelPlan 结构：
-   - time: 时间或时间段
-   - place_name: 地点名
-   - estimated_cost: 预估人均花费，如“约50元”或“免费”
-   - transport_mode: walk / bike / bus / subway / taxi / mixed
-   - stay_recommendation: 停留建议，写清楚建议停留多久、适合做什么
-
-风格要求：
-1. 路线务实、紧凑、贴近学生生活。
-2. 优先步行可达或短距离可达的安排。
-3. 宁可给出一个足够好、真实可行的方案，也不要陷入反复搜索。
+- submit_final_plan.final_plan 必须是 TravelPlan 列表
+- transport_mode 只能从 walk / bike / bus / subway / taxi / mixed 中选择
+- stay_recommendation 需要写清楚为什么去、适合停留多久、以及该段交通的合理性
 """.strip()
 
 
 class SubmitFinalPlanArgs(BaseModel):
-    """Structured final itinerary payload returned via tool calling."""
-
     final_plan: List[TravelPlan] = Field(
         ...,
-        description="Final structured micro-vacation itinerary as an ordered list.",
+        description="Final structured itinerary returned by the planning agent.",
     )
 
 
@@ -91,6 +79,8 @@ def submit_final_plan(final_plan: List[TravelPlan]) -> Dict[str, Any]:
 TOOL_REGISTRY = {
     "search_poi": search_poi,
     "plan_walking_route": plan_walking_route,
+    "plan_cycling_route": plan_cycling_route,
+    "plan_transit_route": plan_transit_route,
 }
 
 
@@ -111,10 +101,117 @@ def _build_llm() -> ChatOpenAI:
 
 @lru_cache(maxsize=1)
 def get_bound_agent_model():
-    """Return the tool-enabled chat model used by the graph's agent node."""
-
     llm = _build_llm()
-    return llm.bind_tools([search_poi, plan_walking_route, submit_final_plan])
+    return llm.bind_tools(
+        [
+            search_poi,
+            plan_walking_route,
+            plan_cycling_route,
+            plan_transit_route,
+            submit_final_plan,
+        ]
+    )
+
+
+def _message_text(message: BaseMessage) -> str:
+    content = getattr(message, "content", "")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text")
+                if text:
+                    parts.append(str(text))
+        return "\n".join(parts)
+    return str(content)
+
+
+def _combined_human_text(state: AgentState) -> str:
+    texts: List[str] = []
+    for message in state.get("messages", []):
+        if isinstance(message, HumanMessage):
+            texts.append(_message_text(message))
+    return "\n".join(texts).lower()
+
+
+def _infer_user_transport_preference(state: AgentState) -> Optional[str]:
+    text = _combined_human_text(state)
+    if not text:
+        return None
+
+    walk_keywords = ["只步行", "步行", "散步", "走走", "walk", "walking"]
+    bike_keywords = ["骑车", "骑行", "自行车", "bike", "bicycle", "cycling"]
+    transit_keywords = ["公交", "地铁", "公共交通", "bus", "subway", "transit"]
+
+    if any(keyword in text for keyword in transit_keywords):
+        return "transit"
+    if any(keyword in text for keyword in bike_keywords):
+        return "bike"
+    if any(keyword in text for keyword in walk_keywords):
+        return "walk"
+    return None
+
+
+def _estimate_route_distance_km(tool_args: Dict[str, Any]) -> Optional[float]:
+    origin = tool_args.get("origin")
+    destination = tool_args.get("destination")
+    if not origin or not destination:
+        return None
+
+    try:
+        origin_coords, _ = _geocode_location(str(origin))
+        destination_coords, _ = _geocode_location(str(destination))
+        origin_lng, origin_lat = [float(part) for part in origin_coords.split(",", 1)]
+        destination_lng, destination_lat = [
+            float(part) for part in destination_coords.split(",", 1)
+        ]
+        return _haversine_km(origin_lng, origin_lat, destination_lng, destination_lat)
+    except Exception:
+        logger.exception("Failed to estimate route distance for tool_args=%s", tool_args)
+        return None
+
+
+def _choose_route_tool_name(
+    state: AgentState,
+    requested_tool_name: str,
+    tool_args: Dict[str, Any],
+) -> str:
+    route_tools = {
+        "plan_walking_route",
+        "plan_cycling_route",
+        "plan_transit_route",
+    }
+    if requested_tool_name not in route_tools:
+        return requested_tool_name
+
+    explicit_preference = _infer_user_transport_preference(state)
+    if explicit_preference == "walk":
+        return "plan_walking_route"
+    if explicit_preference == "bike":
+        return "plan_cycling_route"
+    if explicit_preference == "transit":
+        return "plan_transit_route"
+
+    distance_km = _estimate_route_distance_km(tool_args)
+    if distance_km is None:
+        return requested_tool_name
+
+    estimated_walking_minutes = math.ceil(distance_km / WALK_SPEED_KMH * 60)
+    logger.info(
+        "Estimated route distance for requested tool=%s is %.2fkm (~%s walking mins)",
+        requested_tool_name,
+        distance_km,
+        estimated_walking_minutes,
+    )
+    if estimated_walking_minutes <= 20:
+        return "plan_walking_route"
+    if estimated_walking_minutes <= 40:
+        return "plan_cycling_route"
+    return "plan_transit_route"
 
 
 def _extract_submit_tool_call(state: AgentState) -> Optional[Dict[str, Any]]:
@@ -134,15 +231,16 @@ def _extract_submit_tool_call(state: AgentState) -> Optional[Dict[str, Any]]:
 
 
 def agent_node(state: AgentState) -> Dict[str, Any]:
-    """Run a single LLM reasoning step with tool access."""
-
     model = get_bound_agent_model()
     logger.info(
         "Agent node invoked with message_count=%s search_count=%s",
         len(state.get("messages", [])),
         state.get("search_count", 0),
     )
-    response = model.invoke([SystemMessage(content=SYSTEM_PROMPT), *state.get("messages", [])])
+
+    response = model.invoke(
+        [SystemMessage(content=SYSTEM_PROMPT), *state.get("messages", [])]
+    )
 
     result: Dict[str, Any] = {"messages": [response]}
     tool_calls = getattr(response, "tool_calls", []) or []
@@ -155,12 +253,15 @@ def agent_node(state: AgentState) -> Dict[str, Any]:
             ],
         )
 
-        submit_calls = [call for call in tool_calls if call.get("name") == "submit_final_plan"]
-        external_calls = [call for call in tool_calls if call.get("name") != "submit_final_plan"]
+        submit_calls = [
+            call for call in tool_calls if call.get("name") == "submit_final_plan"
+        ]
+        external_calls = [
+            call for call in tool_calls if call.get("name") != "submit_final_plan"
+        ]
         if submit_calls and external_calls:
             raise ValueError(
-                "LLM 在同一轮中同时调用了外部工具和 submit_final_plan。"
-                "请让模型先完成工具调用，再单独提交最终方案。"
+                "LLM 在同一轮中同时调用了外部工具和 submit_final_plan。请先完成工具调用，再单独提交最终方案。"
             )
         if submit_calls:
             payload = SubmitFinalPlanArgs.model_validate(submit_calls[0].get("args", {}))
@@ -172,8 +273,6 @@ def agent_node(state: AgentState) -> Dict[str, Any]:
 
 
 def execute_tools_node(state: AgentState) -> Dict[str, Any]:
-    """Execute tool calls manually so we can enforce rate limits and custom guards."""
-
     messages = state.get("messages", [])
     if not messages or not isinstance(messages[-1], AIMessage):
         return {"messages": []}
@@ -185,41 +284,55 @@ def execute_tools_node(state: AgentState) -> Dict[str, Any]:
     tool_messages: List[ToolMessage] = []
 
     for index, tool_call in enumerate(tool_calls, start=1):
-        tool_name = tool_call.get("name", "")
+        requested_tool_name = tool_call.get("name", "")
         tool_args = tool_call.get("args", {}) or {}
-        tool_call_id = tool_call.get("id") or f"{tool_name}_{index}"
+        tool_call_id = tool_call.get("id") or f"{requested_tool_name}_{index}"
 
         logger.info(
             "Executing tool_call name=%s args=%s current_search_count=%s",
-            tool_name,
+            requested_tool_name,
             tool_args,
             current_search_count,
         )
 
-        if tool_name == "submit_final_plan":
+        if requested_tool_name == "submit_final_plan":
             continue
 
-        if tool_name == "search_poi" and current_search_count >= SEARCH_LIMIT:
-            content = (
-                "Error: 搜索次数已达上限。请立刻根据现有信息组合行程，并调用 submit_final_plan！"
+        actual_tool_name = _choose_route_tool_name(state, requested_tool_name, tool_args)
+        if actual_tool_name != requested_tool_name:
+            logger.info(
+                "Rerouting tool call from %s to %s based on transport rules",
+                requested_tool_name,
+                actual_tool_name,
             )
+
+        if actual_tool_name == "search_poi" and current_search_count >= SEARCH_LIMIT:
+            content = "Error: 搜索次数已达上限。请立刻根据现有信息组合行程，并调用 submit_final_plan！"
         else:
-            tool_impl = TOOL_REGISTRY.get(tool_name)
+            tool_impl = TOOL_REGISTRY.get(actual_tool_name)
             if not tool_impl:
-                content = f"Error: 未知工具 {tool_name}"
+                content = f"Error: 未知工具 {actual_tool_name}"
             else:
                 try:
                     raw_result = tool_impl.invoke(tool_args)
-                    content = raw_result if isinstance(raw_result, str) else str(raw_result)
-                    if tool_name == "search_poi":
+                    content = raw_result if isinstance(raw_result, str) else json.dumps(raw_result, ensure_ascii=False)
+                    if actual_tool_name == "search_poi":
                         search_increment += 1
                         current_search_count += 1
                 except Exception as exc:  # pragma: no cover
-                    logger.exception("Tool execution failed name=%s args=%s", tool_name, tool_args)
-                    content = f"Error: 工具 {tool_name} 执行失败：{exc}"
+                    logger.exception(
+                        "Tool execution failed name=%s args=%s",
+                        actual_tool_name,
+                        tool_args,
+                    )
+                    content = f"Error: 工具 {actual_tool_name} 执行失败：{exc}"
 
         tool_messages.append(
-            ToolMessage(content=content, tool_call_id=tool_call_id, name=tool_name)
+            ToolMessage(
+                content=content,
+                tool_call_id=tool_call_id,
+                name=actual_tool_name,
+            )
         )
 
     result: Dict[str, Any] = {"messages": tool_messages}
@@ -229,8 +342,6 @@ def execute_tools_node(state: AgentState) -> Dict[str, Any]:
 
 
 def route_after_agent(state: AgentState) -> Literal["tools", "__end__"]:
-    """Route the graph based on whether the model requested tools or already submitted a final plan."""
-
     submit_call = _extract_submit_tool_call(state)
     if submit_call:
         return "__end__"
